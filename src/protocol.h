@@ -37,6 +37,7 @@ bool nso_stick_calibrate(struct nso_stick_axis axes[2], const uint8_t packed[9])
 bool nso_decode(const uint8_t *report, size_t size, struct nso_state *raw);
 void nso_normalize(const struct nso_state *raw, const struct nso_calibration *cal,
                    struct nso_state *mapped);
-void nso_rumble_report(uint8_t report[NSO_REPORT_SIZE], unsigned int sequence, bool active);
+enum nso_motor { NSO_MOTOR_OFF = 0, NSO_MOTOR_ON = 1, NSO_MOTOR_STOP = 2, NSO_MOTOR_IDLE };
+void nso_rumble_report(uint8_t report[NSO_REPORT_SIZE], unsigned int sequence, enum nso_motor motor);
 
 #endif

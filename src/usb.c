@@ -214,14 +214,78 @@ int nso_usb_read(struct nso_usb *usb, uint8_t report[NSO_REPORT_SIZE])
     return rc < 0 ? rc : transferred;
 }
 
-int nso_usb_rumble(struct nso_usb *usb, bool active)
+static int send_stop(struct nso_usb *usb)
 {
     uint8_t report[NSO_REPORT_SIZE];
-    nso_rumble_report(report, usb->rumble_sequence++, active);
+    nso_rumble_report(report, usb->rumble_sequence++, NSO_MOTOR_STOP);
     int transferred;
     const int rc = libusb_interrupt_transfer(usb->handle, HID_OUT, report,
                                             NSO_REPORT_SIZE, &transferred, 30);
     if (rc < 0)
         return rc;
     return transferred == NSO_REPORT_SIZE ? 0 : LIBUSB_ERROR_IO;
+}
+
+enum { OUTPUT_PENDING = 1 };
+
+static void LIBUSB_CALL output_complete(struct libusb_transfer *transfer)
+{
+    struct nso_usb *usb = transfer->user_data;
+    int status = LIBUSB_ERROR_IO;
+    if (transfer->status == LIBUSB_TRANSFER_COMPLETED && transfer->actual_length == NSO_REPORT_SIZE)
+        status = 0;
+    else if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE)
+        status = LIBUSB_ERROR_NO_DEVICE;
+    else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT)
+        status = LIBUSB_ERROR_TIMEOUT;
+    /* A different player can dispatch this callback while reading its own pad. */
+    atomic_store(&usb->output_status, status);
+}
+
+int nso_usb_service_rumble(struct nso_usb *usb, uint16_t magnitude, const struct timespec *now)
+{
+    const int status = atomic_load(&usb->output_status);
+    if (status == OUTPUT_PENDING)
+        return 0;
+    if (status < 0)
+        return status;
+
+    const enum nso_motor motor = nso_rumble_step(&usb->rumble, magnitude, nso_nanoseconds(now));
+    if (motor == NSO_MOTOR_IDLE)
+        return 0;
+
+    if (!usb->output) {
+        usb->output = libusb_alloc_transfer(0);
+        if (!usb->output)
+            return LIBUSB_ERROR_NO_MEM;
+        libusb_fill_interrupt_transfer(usb->output, usb->handle, HID_OUT,
+                                      usb->output_report, NSO_REPORT_SIZE, output_complete, usb, 30);
+    }
+
+    /* The synchronous input read already pumps libusb events. Keep just one
+       output in flight so a slow endpoint cannot build up stale pulses. */
+    nso_rumble_report(usb->output_report, usb->rumble_sequence++, motor);
+    atomic_store(&usb->output_status, OUTPUT_PENDING);
+    const int rc = libusb_submit_transfer(usb->output);
+    if (rc < 0)
+        atomic_store(&usb->output_status, rc);
+    return rc;
+}
+
+int nso_usb_finish_rumble(struct nso_usb *usb, libusb_context *context)
+{
+    if (!usb->output)
+        return 0;
+    /* Only teardown waits for the last transfer, before releasing its buffer. */
+    while (atomic_load(&usb->output_status) == OUTPUT_PENDING) {
+        struct timeval timeout = {.tv_usec = 10000};
+        libusb_handle_events_timeout(context, &timeout);
+    }
+    const int status = atomic_load(&usb->output_status);
+    int stop_result = 0;
+    if (status != LIBUSB_ERROR_NO_DEVICE && (usb->rumble.next_ns || status < 0))
+        stop_result = send_stop(usb);
+    libusb_free_transfer(usb->output);
+    usb->output = NULL;
+    return status < 0 ? status : stop_result;
 }

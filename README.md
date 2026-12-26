@@ -47,6 +47,11 @@ Unplugging a pad releases its inputs. Reconnecting to the same USB port
 restores its slot during the same run if that slot is still available.
 Press Ctrl+C to stop the bridge.
 
+For `FF_RUMBLE`, the bridge uses the larger of the strong channel and half
+the weak channel. The strongest active effect wins. Intermediate levels
+alternate motor pulses with delta-sigma modulation at a nominal 4 ms interval.
+Full strength runs continuously and zero stops the motor.
+
 ## Device access
 
 The installer checks access to the controller and `/dev/uinput`. Plug in the

@@ -166,27 +166,39 @@ static int erase_effect(struct nso_pad *pad, uint32_t request_id)
     return end == -EINVAL ? 0 : end;
 }
 
-int nso_pad_service_ff(struct nso_pad *pad, const struct timespec *now)
+static int process_ff_event(struct nso_pad *pad, const struct timespec *now)
 {
     struct input_event event;
     const ssize_t count = read(pad->fd, &event, sizeof(event));
+    if (count < 0)
+        return errno == EAGAIN || errno == EINTR ? 0 : -errno;
+    if (count != (ssize_t)sizeof(event))
+        return -EIO;
+
     int rc = 0;
-    if (count == (ssize_t)sizeof(event)) {
-        if (event.type == EV_UINPUT && event.code == UI_FF_UPLOAD)
-            rc = upload_effect(pad, (uint32_t)event.value);
-        else if (event.type == EV_UINPUT && event.code == UI_FF_ERASE)
-            rc = erase_effect(pad, (uint32_t)event.value);
-        else if (now && event.type == EV_FF && event.code < GC_FF_MAX_EFFECTS)
-            gc_ff_start(pad->effects, event.code, event.value, now);
-    } else if (count >= 0) {
-        rc = -EIO;
-    } else if (errno != EAGAIN && errno != EINTR) {
-        rc = -errno;
+    if (event.type == EV_UINPUT && event.code == UI_FF_UPLOAD)
+        rc = upload_effect(pad, (uint32_t)event.value);
+    else if (event.type == EV_UINPUT && event.code == UI_FF_ERASE)
+        rc = erase_effect(pad, (uint32_t)event.value);
+    else if (now && event.type == EV_FF && event.code < GC_FF_MAX_EFFECTS)
+        gc_ff_start(pad->effects, event.code, event.value, now);
+    return rc < 0 ? rc : 1;
+}
+
+int nso_pad_service_ff(struct nso_pad *pad, const struct timespec *now)
+{
+    /* Apply queued starts and stops together, with a bound on work per read. */
+    for (unsigned int i = 0; i < GC_FF_MAX_EFFECTS; ++i) {
+        const int rc = process_ff_event(pad, now);
+        if (rc < 0)
+            return rc;
+        if (!rc)
+            break;
     }
 
     if (now)
         gc_ff_tick(pad->effects, now);
-    return rc;
+    return 0;
 }
 
 void nso_pad_close(struct nso_pad *pad)

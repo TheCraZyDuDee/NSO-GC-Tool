@@ -8,19 +8,30 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 
+#include "protocol.h"
+
+static inline uint64_t nso_nanoseconds(const struct timespec *time)
+{
+    return (uint64_t)time->tv_sec * 1000000000U + (uint64_t)time->tv_nsec;
+}
+
+struct nso_rumble {
+    uint16_t error;
+    uint64_t next_ns;
+};
+
+enum nso_motor nso_rumble_step(struct nso_rumble *rumble, uint16_t magnitude, uint64_t now_ns);
+
 #define GC_FF_MAX_EFFECTS 16
 
 struct gc_ff_effect {
     bool in_use;
-    bool scheduled;
     bool running;
-    uint16_t strong_magnitude;
-    uint16_t weak_magnitude;
+    uint16_t magnitude;
     uint32_t delay_ms;
     uint32_t duration_ms;
-    int32_t cycles_left;
-    struct timespec next_start;
-    struct timespec end_time;
+    uint32_t repeats;
+    uint64_t start_ns;
 };
 
 void gc_ff_cancel_playback(struct gc_ff_effect effects[GC_FF_MAX_EFFECTS]);

@@ -12,6 +12,7 @@
 enum { PLAYER_SLOTS = 4, SCAN_INTERVAL_MS = 250, IDLE_INTERVAL_MS = 50 };
 
 struct bridge {
+    libusb_context *context;
     pthread_mutex_t lock; /* Protects the device references handed to workers. */
     atomic_bool stopping;
 };
@@ -50,11 +51,9 @@ static void usb_error(unsigned int player, const char *action, int error)
 static void play(struct player_slot *slot, struct nso_usb *usb,
                  const struct nso_calibration *calibration, bool *leds_set)
 {
-    bool rumbling = false;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     uint64_t last_input = nso_milliseconds(now);
-    uint64_t next_rumble = 0;
     /* Some pads briefly time out LED commands immediately after USB startup. */
     const uint64_t led_ready = last_input + 100;
     bool led_requested = false;
@@ -99,15 +98,10 @@ static void play(struct player_slot *slot, struct nso_usb *usb,
             return;
         }
 
-        const bool active = gc_ff_rumble_magnitude(slot->pad.effects) != 0;
-        if (active != rumbling || (active && ms >= next_rumble)) {
-            const int rc = nso_usb_rumble(usb, active);
-            if (rc < 0) {
-                usb_error(slot->player, "Writing rumble", rc);
-                return;
-            }
-            rumbling = active;
-            next_rumble = ms + 12;
+        const int rc = nso_usb_service_rumble(usb, gc_ff_rumble_magnitude(slot->pad.effects), &now);
+        if (rc < 0) {
+            usb_error(slot->player, "Writing rumble", rc);
+            return;
         }
     }
 }
@@ -156,8 +150,7 @@ static int connect_and_play(struct player_slot *slot, libusb_device *device)
     bool leds_set = false;
     play(slot, &usb, &calibration, &leds_set);
 
-    if (usb.rumble_sequence)
-        nso_usb_rumble(&usb, false);
+    nso_usb_finish_rumble(&usb, slot->bridge->context);
     /* Clear the LEDs when releasing a live controller on shutdown. */
     if (leds_set && atomic_load(&slot->bridge->stopping))
         nso_usb_set_player_leds(&usb, 0);
@@ -260,7 +253,7 @@ static void assign_controllers(struct player_slot slots[PLAYER_SLOTS],
 
 int nso_run_bridge(libusb_context *context, const volatile sig_atomic_t *stop_requested)
 {
-    struct bridge bridge = {.lock = PTHREAD_MUTEX_INITIALIZER, .stopping = false};
+    struct bridge bridge = {.context = context, .lock = PTHREAD_MUTEX_INITIALIZER, .stopping = false};
     struct player_slot slots[PLAYER_SLOTS] = {0};
 
     /* Keep termination signals on the main thread. Workers use the atomic flag. */

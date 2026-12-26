@@ -3,34 +3,11 @@
 #include <errno.h>
 #include <string.h>
 
-static struct timespec ts_add_ms(const struct timespec *in, uint32_t ms)
-{
-    struct timespec out = *in;
-    out.tv_sec += (time_t)(ms / 1000U);
-    out.tv_nsec += (long)((ms % 1000U) * 1000000UL);
-    if (out.tv_nsec >= 1000000000L) {
-        out.tv_sec++;
-        out.tv_nsec -= 1000000000L;
-    }
-    return out;
-}
-
-static int ts_cmp(const struct timespec *a, const struct timespec *b)
-{
-    if (a->tv_sec < b->tv_sec) return -1;
-    if (a->tv_sec > b->tv_sec) return 1;
-    if (a->tv_nsec < b->tv_nsec) return -1;
-    if (a->tv_nsec > b->tv_nsec) return 1;
-    return 0;
-}
-
 static void clear_runtime(struct gc_ff_effect *e)
 {
-    e->scheduled = false;
     e->running = false;
-    e->cycles_left = 0;
-    e->next_start = (struct timespec){0, 0};
-    e->end_time = (struct timespec){0, 0};
+    e->repeats = 0;
+    e->start_ns = 0;
 }
 
 void gc_ff_cancel_playback(struct gc_ff_effect effects[GC_FF_MAX_EFFECTS])
@@ -53,12 +30,17 @@ int gc_ff_upload(struct gc_ff_effect effects[GC_FF_MAX_EFFECTS],
         return -EINVAL;
 
     struct gc_ff_effect *e = &effects[id];
-    memset(e, 0, sizeof(*e));
+    if (!upload->old.type || !e->in_use)
+        memset(e, 0, sizeof(*e));
     e->in_use = true;
-    e->strong_magnitude = upload->effect.u.rumble.strong_magnitude;
-    e->weak_magnitude = upload->effect.u.rumble.weak_magnitude;
+    /* The single motor gives the high-frequency channel half weight. */
+    const uint16_t strong = upload->effect.u.rumble.strong_magnitude;
+    const uint16_t weak = upload->effect.u.rumble.weak_magnitude >> 1;
+    e->magnitude = strong > weak ? strong : weak;
     e->delay_ms = upload->effect.replay.delay;
     e->duration_ms = upload->effect.replay.length;
+    if (!e->magnitude)
+        clear_runtime(e);
     return id;
 }
 
@@ -78,44 +60,38 @@ void gc_ff_start(struct gc_ff_effect effects[GC_FF_MAX_EFFECTS], unsigned int id
     struct gc_ff_effect *e = &effects[id];
     clear_runtime(e);
 
-    if (value <= 0 || (e->strong_magnitude == 0 && e->weak_magnitude == 0))
+    if (value <= 0 || !e->magnitude)
         return;
 
-    e->cycles_left = value - 1;
-    e->next_start = ts_add_ms(now, e->delay_ms);
-    e->scheduled = true;
+    e->repeats = (uint32_t)value;
+    e->start_ns = nso_nanoseconds(now);
 }
 
 bool gc_ff_tick(struct gc_ff_effect effects[GC_FF_MAX_EFFECTS],
                 const struct timespec *now)
 {
     bool any_active = false;
-
-    for (int i = 0; i < GC_FF_MAX_EFFECTS; ++i) {
+    const uint64_t now_ns = nso_nanoseconds(now);
+    for (size_t i = 0; i < GC_FF_MAX_EFFECTS; ++i) {
         struct gc_ff_effect *e = &effects[i];
-        if (!e->in_use)
+        if (!e->repeats)
             continue;
 
-        if (e->scheduled && ts_cmp(now, &e->next_start) >= 0) {
-            e->scheduled = false;
-            e->running = true;
-            e->end_time = ts_add_ms(now, e->duration_ms);
-        }
-
-        if (e->running) {
-            if (e->duration_ms == 0 || ts_cmp(now, &e->end_time) < 0) {
-                any_active = true;
-            } else if (e->cycles_left > 0) {
-                e->cycles_left--;
-                e->running = false;
-                e->next_start = ts_add_ms(now, e->delay_ms);
-                e->scheduled = true;
-            } else {
-                e->running = false;
+        /* Anchor repetitions to the play request. A late read can skip an
+           entire pulse without replaying it or stretching the effect. */
+        const uint64_t elapsed_ms = (now_ns - e->start_ns) / 1000000U;
+        if (!e->duration_ms) {
+            e->running = elapsed_ms >= e->delay_ms;
+        } else {
+            const uint32_t cycle_ms = e->delay_ms + e->duration_ms;
+            if (elapsed_ms / cycle_ms >= e->repeats) {
+                clear_runtime(e);
+                continue;
             }
+            e->running = elapsed_ms % cycle_ms >= e->delay_ms;
         }
+        any_active |= e->running;
     }
-
     return any_active;
 }
 
@@ -130,11 +106,38 @@ uint16_t gc_ff_rumble_magnitude(const struct gc_ff_effect effects[GC_FF_MAX_EFFE
         const struct gc_ff_effect *e = &effects[i];
         if (!e->in_use || !e->running)
             continue;
-        const uint16_t candidate = e->strong_magnitude > e->weak_magnitude
-                                       ? e->strong_magnitude : e->weak_magnitude;
-        if (candidate > magnitude)
-            magnitude = candidate;
+        if (e->magnitude > magnitude)
+            magnitude = e->magnitude;
     }
     return magnitude;
+}
+
+enum nso_motor nso_rumble_step(struct nso_rumble *rumble, uint16_t magnitude, uint64_t now_ns)
+{
+    if (!magnitude) {
+        if (!rumble->next_ns)
+            return NSO_MOTOR_IDLE;
+        *rumble = (struct nso_rumble){0};
+        return NSO_MOTOR_STOP;
+    }
+
+    /* Both interrupt endpoints poll every 4 ms. Allow small variations in
+       input completion time, and skip missed slots instead of sending bursts. */
+    const uint64_t period = 4000000;
+    const uint64_t tolerance = 500000;
+    if (now_ns + tolerance < rumble->next_ns)
+        return NSO_MOTOR_IDLE;
+    if (!rumble->next_ns || now_ns >= rumble->next_ns + period)
+        rumble->next_ns = now_ns;
+    rumble->next_ns += period;
+
+    /* First-order delta-sigma. The first nonzero sample starts the motor.
+       Keep the residual across intensity changes, reset it on STOP. */
+    if (rumble->error < magnitude) {
+        rumble->error = (uint16_t)(rumble->error + (UINT16_MAX - magnitude));
+        return NSO_MOTOR_ON;
+    }
+    rumble->error = (uint16_t)(rumble->error - magnitude);
+    return NSO_MOTOR_OFF;
 }
 

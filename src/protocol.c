@@ -93,10 +93,10 @@ void nso_normalize(const struct nso_state *raw, const struct nso_calibration *ca
     }
 }
 
-void nso_rumble_report(uint8_t report[NSO_REPORT_SIZE], unsigned int sequence, bool active)
+void nso_rumble_report(uint8_t report[NSO_REPORT_SIZE], unsigned int sequence, enum nso_motor motor)
 {
     memset(report, 0, NSO_REPORT_SIZE);
     report[0] = 0x03;
     report[1] = (uint8_t)(0x50 | (sequence & 0x0f));
-    report[2] = active ? 0x01 : 0x02;
+    report[2] = (uint8_t)motor;
 }

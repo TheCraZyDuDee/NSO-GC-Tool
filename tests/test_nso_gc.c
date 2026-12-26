@@ -97,7 +97,7 @@ static void test_rumble(void)
     CHECK(!gc_ff_tick(effects, &time));
     time.tv_nsec = 10000000;
     CHECK(gc_ff_tick(effects, &time));
-    CHECK(gc_ff_rumble_magnitude(effects) == 25000);
+    CHECK(gc_ff_rumble_magnitude(effects) == 12500);
     time.tv_nsec = 60000000;
     CHECK(!gc_ff_tick(effects, &time) && gc_ff_rumble_magnitude(effects) == 0);
 
@@ -115,10 +115,94 @@ static void test_rumble(void)
     uint8_t report[NSO_REPORT_SIZE];
     const uint8_t motor_on[NSO_REPORT_SIZE] = {3, 0x5f, 1};
     const uint8_t motor_stop[NSO_REPORT_SIZE] = {3, 0x50, 2};
-    nso_rumble_report(report, 15, true);
+    nso_rumble_report(report, 15, NSO_MOTOR_ON);
     CHECK(memcmp(report, motor_on, sizeof(report)) == 0);
-    nso_rumble_report(report, 16, false);
+    nso_rumble_report(report, 16, NSO_MOTOR_STOP);
     CHECK(memcmp(report, motor_stop, sizeof(report)) == 0);
+    nso_rumble_report(report, 17, NSO_MOTOR_OFF);
+    CHECK(report[0] == 3 && report[1] == 0x51 && report[2] == 0);
+}
+
+static void test_modulation(void)
+{
+    const uint16_t levels[] = {1, 16384, 32768, 49152, UINT16_MAX};
+    for (size_t i = 0; i < sizeof(levels) / sizeof(*levels); ++i) {
+        struct nso_rumble motor = {0};
+        uint64_t now = 0;
+        unsigned int pulses = 0;
+        for (unsigned int sample = 0; sample < UINT16_MAX; ++sample) {
+            const enum nso_motor command = nso_rumble_step(&motor, levels[i], now);
+            CHECK(command == NSO_MOTOR_ON || command == NSO_MOTOR_OFF);
+            pulses += command == NSO_MOTOR_ON;
+            CHECK(nso_rumble_step(&motor, levels[i], now + 1000000) == NSO_MOTOR_IDLE);
+            now += 4000000;
+        }
+        CHECK(pulses == levels[i]);
+        CHECK(nso_rumble_step(&motor, 0, now - 1000000) == NSO_MOTOR_STOP);
+        CHECK(nso_rumble_step(&motor, 0, now) == NSO_MOTOR_IDLE);
+        CHECK(nso_rumble_step(&motor, 1, now) == NSO_MOTOR_ON);
+        CHECK(nso_rumble_step(&motor, UINT16_MAX, now + 4000000) == NSO_MOTOR_ON);
+        CHECK(nso_rumble_step(&motor, UINT16_MAX, now + 40000000) == NSO_MOTOR_ON);
+        CHECK(nso_rumble_step(&motor, UINT16_MAX, now + 40000000) == NSO_MOTOR_IDLE);
+    }
+}
+
+static void test_overlap(void)
+{
+    struct gc_ff_effect effects[GC_FF_MAX_EFFECTS] = {0};
+    struct uinput_ff_upload upload = {
+        .effect = {.type = FF_RUMBLE, .id = 0, .replay.length = 20,
+                   .u.rumble = {.strong_magnitude = 10000, .weak_magnitude = 40000}},
+    };
+    struct timespec now = {0};
+    CHECK(gc_ff_upload(effects, &upload) == 0);
+    gc_ff_start(effects, 0, 2, &now);
+    upload.effect.id = 1;
+    upload.effect.u.rumble.strong_magnitude = 50000;
+    CHECK(gc_ff_upload(effects, &upload) == 1);
+    gc_ff_start(effects, 1, 1, &now);
+    CHECK(gc_ff_tick(effects, &now) && gc_ff_rumble_magnitude(effects) == 50000);
+    gc_ff_start(effects, 1, 0, &now);
+    CHECK(gc_ff_rumble_magnitude(effects) == 20000);
+    now.tv_nsec = 20000000;
+    CHECK(gc_ff_tick(effects, &now) && gc_ff_rumble_magnitude(effects) == 20000);
+    upload.effect.id = 0;
+    upload.old.type = FF_RUMBLE;
+    upload.effect.u.rumble.strong_magnitude = UINT16_MAX;
+    CHECK(gc_ff_upload(effects, &upload) == 0);
+    CHECK(gc_ff_rumble_magnitude(effects) == UINT16_MAX);
+    now.tv_nsec = 40000000;
+    CHECK(!gc_ff_tick(effects, &now));
+    gc_ff_start(effects, 0, 1, &now);
+    CHECK(gc_ff_tick(effects, &now));
+    gc_ff_erase(effects, 0);
+    CHECK(gc_ff_rumble_magnitude(effects) == 0);
+
+    upload.old.type = 0;
+    upload.effect.replay.delay = 5;
+    CHECK(gc_ff_upload(effects, &upload) == 0);
+    gc_ff_start(effects, 0, 2, &now);
+    now.tv_nsec = 66000000;
+    CHECK(!gc_ff_tick(effects, &now));
+    now.tv_nsec = 72000000;
+    CHECK(gc_ff_tick(effects, &now));
+    now.tv_nsec = 91000000;
+    CHECK(!gc_ff_tick(effects, &now));
+    gc_ff_start(effects, 0, 1, &now);
+    now.tv_nsec = 120000000;
+    CHECK(!gc_ff_tick(effects, &now));
+
+    upload.effect.replay.delay = 0;
+    upload.effect.replay.length = 0;
+    CHECK(gc_ff_upload(effects, &upload) == 0);
+    gc_ff_start(effects, 0, 1, &now);
+    now.tv_sec = 10;
+    CHECK(gc_ff_tick(effects, &now));
+    upload.old.type = FF_RUMBLE;
+    upload.effect.u.rumble.strong_magnitude = 0;
+    upload.effect.u.rumble.weak_magnitude = 0;
+    CHECK(gc_ff_upload(effects, &upload) == 0);
+    CHECK(!gc_ff_tick(effects, &now) && gc_ff_rumble_magnitude(effects) == 0);
 }
 
 int main(void)
@@ -126,5 +210,7 @@ int main(void)
     test_input();
     test_calibration();
     test_rumble();
+    test_modulation();
+    test_overlap();
     return EXIT_SUCCESS;
 }

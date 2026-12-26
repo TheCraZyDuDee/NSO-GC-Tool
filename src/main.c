@@ -45,25 +45,27 @@ static bool monitor_changed(const struct nso_state *previous, const struct nso_s
     return false;
 }
 
-static int check_rumble(struct nso_usb *usb)
+static int check_rumble(struct nso_usb *usb, libusb_context *context)
 {
     fprintf(stderr, "Sending a one-second rumble test\n");
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
     const uint64_t end = nso_milliseconds(now) + 1000;
+    int rc = 0;
     while (!stopping && nso_milliseconds(now) < end) {
-        const int rc = nso_usb_rumble(usb, true);
-        if (rc < 0) {
-            fprintf(stderr, "Rumble output: %s\n", libusb_error_name(rc));
-            return 1;
-        }
-        const struct timespec interval = {.tv_nsec = 12000000};
-        nanosleep(&interval, NULL);
+        rc = nso_usb_service_rumble(usb, UINT16_MAX, &now);
+        if (rc < 0)
+            break;
+        uint8_t report[NSO_REPORT_SIZE];
+        rc = nso_usb_read(usb, report);
+        if (rc < 0 && rc != LIBUSB_ERROR_TIMEOUT && rc != LIBUSB_ERROR_INTERRUPTED)
+            break;
+        rc = 0;
         clock_gettime(CLOCK_MONOTONIC, &now);
     }
-    const int rc = nso_usb_rumble(usb, false);
-    if (rc < 0) {
-        fprintf(stderr, "Rumble stop: %s\n", libusb_error_name(rc));
+    const int finish = nso_usb_finish_rumble(usb, context);
+    if (rc < 0 || finish < 0) {
+        fprintf(stderr, "Rumble test: %s\n", libusb_error_name(rc < 0 ? rc : finish));
         return 1;
     }
     return 0;
@@ -109,13 +111,6 @@ static int monitor_input(struct nso_usb *usb, const struct nso_calibration *cal)
         }
     }
     return 0;
-}
-
-static void release_usb(struct nso_usb *usb)
-{
-    if (usb->rumble_sequence)
-        nso_usb_rumble(usb, false);
-    nso_usb_close(usb);
 }
 
 static int connect_usb(libusb_context *context, struct nso_usb *usb, struct nso_calibration *cal)
@@ -233,12 +228,12 @@ int main(int argc, char **argv)
     if (rc < 0) {
         report_usb_error(rc);
     } else if (mode == RUMBLE_TEST) {
-        result = check_rumble(&usb);
+        result = check_rumble(&usb, context);
     } else {
         puts("Monitoring NSO GameCube Controller over USB. Press Ctrl+C to stop.");
         result = monitor_input(&usb, &calibration);
     }
-    release_usb(&usb);
+    nso_usb_close(&usb);
 done:
     libusb_exit(context);
     return result;
